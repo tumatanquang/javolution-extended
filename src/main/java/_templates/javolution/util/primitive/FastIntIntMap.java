@@ -1,0 +1,2848 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package _templates.javolution.util.primitive;
+import java.io.IOException;
+import _templates.java.io.ObjectInputStream;
+import _templates.java.io.ObjectOutputStream;
+import _templates.java.io.Serializable;
+import _templates.java.lang.CloneNotSupportedException;
+import _templates.java.lang.Cloneable;
+import _templates.java.lang.IllegalStateException;
+import _templates.java.lang.UnsupportedOperationException;
+import _templates.java.lang.Void;
+import _templates.java.util.NoSuchElementException;
+import _templates.javax.realtime.MemoryArea;
+import _templates.javolution.context.ObjectFactory;
+import _templates.javolution.lang.Reusable;
+import _templates.javolution.util.concurrent.locks.ReadWriteLock;
+import _templates.javolution.util.concurrent.locks.ReentrantWriterPreferenceReadWriteLock;
+import _templates.javolution.util.concurrent.locks.Sync;
+/**
+ * <p> This class represents a high-performance, open-addressing hash map from
+ *     <code>int</code> primitive keys to <code>int</code> primitive values
+ *     with linear probing.</p>
+ *
+ * <p> Unlike standard <code>java.util.HashMap&lt;Integer, Integer&gt;</code> or
+ *     <code>FastMap&lt;Integer, Integer&gt;</code> which allocate wrapping objects
+ *     and entry nodes for every mapping, {@link FastIntIntMap} stores keys and
+ *     values in flat contiguous primitive arrays without any boxing overhead.
+ *     Memory consumption is reduced by 80-90% and cache locality is maximized.</p>
+ *
+ * <p> Absent-key lookup and removal follow Android <code>SparseIntArray</code>
+ *     default-value conventions (returning <code>0</code> or a caller-supplied
+ *     fallback), while {@link #putIfAbsent(int, int)}, {@link #removeKey(int)},
+ *     and {@link #removeEntry(int, int)} distinguish missing keys explicitly.
+ *     Hash table iteration order is unspecified and may change on rehash.</p>
+ *
+ * <p> Key-value pairs can be iterated directly in a single pass without boxing
+ *     or extra per-entry allocations via {@link #entryIterator()} or
+ *     {@link #entrySet()}:[code]
+ * for(FastIntIntMap.EntryIterator it = map.entryIterator(); it.hasNext();) {
+ *     FastIntIntMap.Entry e = it.next(); // Flyweight handle; do not retain across next().
+ *     int key = e.getKey();
+ *     int value = e.getValue();
+ * }[/code]
+ *     Single-sided iteration without boxing is also available via
+ *     {@link #keyIterator()} and {@link #valueIterator()}.</p>
+ *
+ * <p> {@link #keySet()}, {@link #entrySet()}, {@link #shared()}, and
+ *     {@link #unmodifiable()} return live views backed by this map. In contrast
+ *     to <code>java.util.Map.values()</code>, {@link #values()} and {@link #keys()}
+ *     both return independent snapshot arrays.</p>
+ *
+ * @author <a href="https://github.com/tumatanquang/javolution-extended">Tần Quảng</a>
+ * @version 8.0.0, November 30, 2026
+ */
+public class FastIntIntMap extends FastPrimitiveMap
+		implements Cloneable, Reusable, Serializable {
+	private static final byte FREE = 0;
+	private static final byte OCCUPIED = 1;
+	private static final byte REMOVED = 2;
+	private static final int DEFAULT_CAPACITY = 16;
+	private static final int MAX_CAPACITY = 1 << 30;
+	private static final float LOAD_FACTOR = 0.75f;
+	/**
+	 * Holds the cached key set view (lazily created in the memory area of this map).
+	 */
+	transient volatile FastIntSet _keySet;
+	/**
+	 * Holds the cached entry set view (lazily created in the memory area of this map).
+	 */
+	transient volatile EntrySet _entrySet;
+	/**
+	 * Holds the table keys.
+	 */
+	private transient int[] _keys;
+	/**
+	 * Holds the table values.
+	 */
+	private transient int[] _values;
+	/**
+	 * Holds the state of each slot in the table (FREE, OCCUPIED, or REMOVED).
+	 */
+	private transient byte[] _state;
+	/**
+	 * Holds the bitmask for hash modulo calculations.
+	 */
+	private transient int _mask;
+	/**
+	 * Holds the resize threshold.
+	 */
+	private transient int _threshold;
+	/**
+	 * Holds the count of used slots (OCCUPIED + REMOVED).
+	 */
+	private transient int _used;
+	/**
+	 * Constructs an empty map with default initial capacity (16).
+	 */
+	public FastIntIntMap() {
+		this(DEFAULT_CAPACITY);
+	}
+	/**
+	 * Constructs an empty map with the specified initial capacity.
+	 *
+	 * @param capacity the initial capacity.
+	 */
+	public FastIntIntMap(int capacity) {
+		int cap = DEFAULT_CAPACITY;
+		final int min = Math.max(DEFAULT_CAPACITY, capacity);
+		while(cap < min && cap < MAX_CAPACITY) {
+			cap <<= 1;
+		}
+		initCapacity(cap);
+	}
+	/**
+	 * Constructs a map initialized with parallel arrays of keys and values.
+	 *
+	 * @param keys the array of initial keys.
+	 * @param values the array of initial values.
+	 * @throws NullPointerException if <code>keys</code> or <code>values</code> is <code>null</code>.
+	 * @throws IllegalArgumentException if <code>keys.length != values.length</code>.
+	 */
+	public FastIntIntMap(int[] keys, int[] values) {
+		if(keys == null)
+			throw new NullPointerException("keys is null");
+		if(values == null)
+			throw new NullPointerException("values is null");
+		if(keys.length != values.length)
+			throw new IllegalArgumentException(
+					"keys and values must have equal length");
+		initCapacity(capacityForSize(keys.length));
+		putAllInternal(keys, values);
+	}
+	/**
+	 * Constructs a map containing the mappings of the specified map.
+	 *
+	 * @param map the map whose mappings are to be copied.
+	 * @throws NullPointerException if <code>map</code> is <code>null</code>.
+	 */
+	public FastIntIntMap(FastIntIntMap map) {
+		if(map == null)
+			throw new NullPointerException("map is null");
+		initCapacity(capacityForSize(map.size()));
+		putAllInternal(map);
+	}
+	/**
+	 * No-op constructor for internal view classes ({@link Unmodifiable}, {@link Shared}).
+	 * Skips all backing array allocation.
+	 */
+	private FastIntIntMap(Void unused) {}
+	private static final int capacityForSize(int size) {
+		if(size <= 0)
+			return DEFAULT_CAPACITY;
+		int cap = DEFAULT_CAPACITY;
+		while(cap * LOAD_FACTOR <= size && cap < MAX_CAPACITY) {
+			cap <<= 1;
+		}
+		return cap;
+	}
+	private final void initCapacity(int cap) {
+		_keys = new int[cap];
+		_values = new int[cap];
+		_state = new byte[cap];
+		_mask = cap - 1;
+		_threshold = (int) (cap * LOAD_FACTOR);
+	}
+	private final int hash(int key) {
+		int h = key * 0x9E3779B9;
+		h ^= h >>> 16;
+		return h & _mask;
+	}
+	private final void rehash(final int newCapacity) {
+		MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+			public final void run() {
+				final int[] oldKeys = _keys, oldValues = _values;
+				final byte[] oldState = _state;
+				final int oldCap = oldKeys.length;
+				_keys = new int[newCapacity];
+				_values = new int[newCapacity];
+				_state = new byte[newCapacity];
+				_mask = newCapacity - 1;
+				_threshold = (int) (newCapacity * LOAD_FACTOR);
+				_used = 0;
+				for(int i = -1; ++i < oldCap;) {
+					if(oldState[i] == OCCUPIED) {
+						final int key = oldKeys[i];
+						int idx = hash(key);
+						while(_state[idx] != FREE) {
+							idx = idx + 1 & _mask;
+						}
+						_keys[idx] = key;
+						_values[idx] = oldValues[i];
+						_state[idx] = OCCUPIED;
+						++_used;
+					}
+				}
+			}
+		});
+	}
+	private final void ensureCapacityInternal(int minCapacity) {
+		final int length;
+		if(minCapacity >= _threshold
+				&& (length = _keys.length) < MAX_CAPACITY) {
+			int newCap = length;
+			while(newCap * LOAD_FACTOR <= minCapacity
+					&& newCap < MAX_CAPACITY) {
+				newCap <<= 1;
+			}
+			if(newCap > length) {
+				rehash(newCap);
+			}
+		}
+	}
+	private final int indexOf(int key) {
+		if(_size == 0)
+			return -1;
+		final int length = _keys.length;
+		int idx = hash(key);
+		for(int probes = -1; ++probes < length;) {
+			final byte state = _state[idx];
+			if(state == FREE)
+				return -1;
+			if(state == OCCUPIED && _keys[idx] == key)
+				return idx;
+			idx = idx + 1 & _mask;
+		}
+		return -1;
+	}
+	private final int findSlotForPut(int key) {
+		final int length = _keys.length;
+		int idx = hash(key), firstRemoved = -1, free = -1;
+		for(int probes = -1; ++probes < length;) {
+			final byte state = _state[idx];
+			if(state == FREE) {
+				free = idx;
+				break;
+			}
+			if(state == OCCUPIED) {
+				if(_keys[idx] == key)
+					return idx;
+			}
+			else if(firstRemoved < 0) {
+				firstRemoved = idx;
+			}
+			idx = idx + 1 & _mask;
+		}
+		final int targetIdx = firstRemoved >= 0 ? firstRemoved : free;
+		if(targetIdx < 0) {
+			if(_size + 1 >= _threshold && length < MAX_CAPACITY) {
+				rehash(length << 1);
+			}
+			else if(_used > _size) {
+				rehash(length);
+			}
+			else
+				throw new IllegalStateException("Map capacity limit exceeded");
+			return findSlotForPut(key);
+		}
+		if(_size + 1 >= _threshold && length < MAX_CAPACITY) {
+			rehash(length << 1);
+			return findSlotForPut(key);
+		}
+		if(_used + (_state[targetIdx] == FREE ? 1 : 0) >= _threshold) {
+			rehash(length);
+			return findSlotForPut(key);
+		}
+		return ~targetIdx;
+	}
+	private final void insertAt(int targetIdx, int key, int value) {
+		_keys[targetIdx] = key;
+		_values[targetIdx] = value;
+		if(_state[targetIdx] == FREE) {
+			++_used;
+		}
+		_state[targetIdx] = OCCUPIED;
+		++_size;
+	}
+	private final void removeAt(int idx) {
+		_state[idx] = REMOVED;
+		--_size;
+	}
+	private final boolean putEntry(int key, int value) {
+		final int slot = findSlotForPut(key);
+		if(slot >= 0) {
+			if(_values[slot] == value)
+				return false;
+			_values[slot] = value;
+			return true;
+		}
+		insertAt(~slot, key, value);
+		return true;
+	}
+	private final boolean putAllInternal(int[] keys, int[] values) {
+		if(keys == null && values == null)
+			return false;
+		if(keys == null || values == null || keys.length != values.length)
+			throw new IllegalArgumentException(
+					"keys and values must be non-null and of equal length");
+		final int length = keys.length;
+		if(length == 0)
+			return false;
+		ensureCapacityInternal(_size + length);
+		boolean modified = false;
+		for(int i = -1; ++i < length;) {
+			if(putEntry(keys[i], values[i])) {
+				modified = true;
+			}
+		}
+		return modified;
+	}
+	private final boolean putAllInternal(FastIntIntMap map) {
+		if(map == null)
+			return false;
+		final FastIntIntMap src = map instanceof Unmodifiable
+				? ((Unmodifiable) map)._map
+				: map;
+		if(src == this || src instanceof Shared && ((Shared) src)._map == this
+				|| src.isEmpty())
+			return false;
+		ensureCapacityInternal(_size + src.size());
+		boolean modified = false;
+		if(src.getClass() == FastIntIntMap.class) {
+			final int[] keys = src._keys, values = src._values;
+			final byte[] state = src._state;
+			final int length = keys.length;
+			for(int i = -1; ++i < length;) {
+				if(state[i] == OCCUPIED && putEntry(keys[i], values[i])) {
+					modified = true;
+				}
+			}
+		}
+		else {
+			final EntryIterator it = src.entryIterator();
+			while(it.hasNext()) {
+				final Entry entry = it.next();
+				if(putEntry(entry.getKey(), entry.getValue())) {
+					modified = true;
+				}
+			}
+		}
+		return modified;
+	}
+	/**
+	 * Returns the value mapped to the specified key, or <code>0</code> if
+	 * this map contains no mapping for the key.
+	 *
+	 * @param key the key whose associated value is to be returned.
+	 * @return the value mapped to <code>key</code>, or <code>0</code> if absent.
+	 */
+	public int get(int key) {
+		return get(key, 0);
+	}
+	/**
+	 * Returns the value mapped to the specified key, or
+	 * <code>valueIfKeyNotFound</code> if this map contains no mapping for the key.
+	 *
+	 * @param key the key whose associated value is to be returned.
+	 * @param valueIfKeyNotFound the fallback value to return when the key is absent.
+	 * @return the value mapped to <code>key</code>, or <code>valueIfKeyNotFound</code>.
+	 */
+	public int get(int key, int valueIfKeyNotFound) {
+		final int idx = indexOf(key);
+		return idx < 0 ? valueIfKeyNotFound : _values[idx];
+	}
+	/**
+	 * Returns <code>true</code> if this map contains a mapping for the specified key.
+	 *
+	 * @param key the key whose presence in this map is to be tested.
+	 * @return <code>true</code> if this map contains a mapping for <code>key</code>.
+	 */
+	public boolean containsKey(int key) {
+		return indexOf(key) >= 0;
+	}
+	/**
+	 * Returns <code>true</code> if this map maps one or more keys to the specified value.
+	 *
+	 * @param value the value whose presence in this map is to be tested.
+	 * @return <code>true</code> if this map contains at least one mapping to <code>value</code>.
+	 */
+	public boolean containsValue(int value) {
+		if(_size == 0)
+			return false;
+		final int length = _keys.length;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED && _values[i] == value)
+				return true;
+		}
+		return false;
+	}
+	/**
+	 * Returns <code>true</code> if this map maps the specified key to the specified value.
+	 *
+	 * @param key the key whose mapping is to be tested.
+	 * @param value the value expected to be associated with <code>key</code>.
+	 * @return <code>true</code> if this map maps <code>key</code> to <code>value</code>.
+	 */
+	public boolean containsEntry(int key, int value) {
+		final int idx = indexOf(key);
+		return idx >= 0 && _values[idx] == value;
+	}
+	/**
+	 * Associates the specified value with the specified key in this map.
+	 * If the map previously contained a mapping for the key, the old value is replaced.
+	 *
+	 * @param key the key with which the specified value is to be associated.
+	 * @param value the value to be associated with the specified key.
+	 * @return the previous value associated with <code>key</code>, or <code>0</code>
+	 *         if there was no mapping for <code>key</code>.
+	 */
+	public int put(int key, int value) {
+		final int slot = findSlotForPut(key);
+		if(slot >= 0) {
+			final int old = _values[slot];
+			_values[slot] = value;
+			return old;
+		}
+		insertAt(~slot, key, value);
+		return 0;
+	}
+	/**
+	 * Associates the specified value with the specified key if the key is not
+	 * already present in this map.
+	 *
+	 * @param key the key with which the specified value is to be associated.
+	 * @param value the value to be associated if the key is absent.
+	 * @return <code>true</code> if the mapping was inserted; <code>false</code>
+	 *         if the key was already present.
+	 */
+	public boolean putIfAbsent(int key, int value) {
+		final int slot = findSlotForPut(key);
+		if(slot >= 0)
+			return false;
+		insertAt(~slot, key, value);
+		return true;
+	}
+	/**
+	 * Copies all key-value pairs from the specified parallel arrays into this map.
+	 *
+	 * @param keys the array of keys to insert.
+	 * @param values the array of values corresponding to <code>keys</code>.
+	 * @return <code>true</code> if this map changed as a result of the call.
+	 * @throws IllegalArgumentException if only one array is <code>null</code>
+	 *         or <code>keys.length != values.length</code>.
+	 */
+	public boolean putAll(int[] keys, int[] values) {
+		return putAllInternal(keys, values);
+	}
+	/**
+	 * Copies all mappings from the specified map into this map.
+	 *
+	 * @param map the map whose mappings are to be stored in this map.
+	 * @return <code>true</code> if this map changed as a result of the call.
+	 */
+	public boolean putAll(FastIntIntMap map) {
+		return putAllInternal(map);
+	}
+	/**
+	 * Removes the mapping for the specified key from this map if present.
+	 *
+	 * @param key the key whose mapping is to be removed.
+	 * @return the previous value associated with <code>key</code>, or <code>0</code>
+	 *         if there was no mapping for <code>key</code>.
+	 */
+	public int remove(int key) {
+		return remove(key, 0);
+	}
+	/**
+	 * Removes the mapping for the specified key from this map if present, returning
+	 * <code>valueIfKeyNotFound</code> when the key is absent.
+	 *
+	 * @param key the key whose mapping is to be removed.
+	 * @param valueIfKeyNotFound the fallback value to return when the key is absent.
+	 * @return the previous value associated with <code>key</code>, or
+	 *         <code>valueIfKeyNotFound</code> if there was no mapping for <code>key</code>.
+	 */
+	public int remove(int key, int valueIfKeyNotFound) {
+		final int idx = indexOf(key);
+		if(idx < 0)
+			return valueIfKeyNotFound;
+		final int old = _values[idx];
+		removeAt(idx);
+		return old;
+	}
+	/**
+	 * Removes the mapping for the specified key from this map if present.
+	 *
+	 * @param key the key whose mapping is to be removed.
+	 * @return <code>true</code> if this map contained a mapping for <code>key</code>.
+	 */
+	public boolean removeKey(int key) {
+		final int idx = indexOf(key);
+		if(idx < 0)
+			return false;
+		removeAt(idx);
+		return true;
+	}
+	/**
+	 * Removes the entry for the specified key only if it is currently mapped to
+	 * the specified value.
+	 *
+	 * @param key the key with which the specified value is associated.
+	 * @param value the value expected to be associated with the specified key.
+	 * @return <code>true</code> if the mapping was removed.
+	 */
+	public boolean removeEntry(int key, int value) {
+		final int idx = indexOf(key);
+		if(idx < 0 || _values[idx] != value)
+			return false;
+		removeAt(idx);
+		return true;
+	}
+	/**
+	 * Removes from this map all mappings whose keys appear in the specified array.
+	 *
+	 * @param keys the array containing keys to be removed from this map.
+	 * @return <code>true</code> if this map changed as a result of the call.
+	 */
+	public boolean removeAllKeys(int[] keys) {
+		final int length;
+		if(keys == null || (length = keys.length) == 0 || _size == 0)
+			return false;
+		boolean modified = false;
+		for(int i = -1; ++i < length;) {
+			if(removeKey(keys[i])) {
+				modified = true;
+			}
+		}
+		return modified;
+	}
+	/**
+	 * Removes from this map all mappings whose keys are contained in the specified set.
+	 *
+	 * @param keys the set containing keys to be removed from this map.
+	 * @return <code>true</code> if this map changed as a result of the call.
+	 */
+	public boolean removeAllKeys(FastIntSet keys) {
+		if(keys == null || _size == 0)
+			return false;
+		if(_keySet != null
+				&& (keys == _keySet || keys == _keySet._unmodifiable)) {
+			clear();
+			return true;
+		}
+		if(keys.isEmpty())
+			return false;
+		boolean modified = false;
+		final FastIntIterator it = (FastIntIterator) keys.iterator();
+		while(it.hasNext()) {
+			if(removeKey(it.next())) {
+				modified = true;
+			}
+		}
+		return modified;
+	}
+	/**
+	 * Retains only the mappings in this map whose keys are contained in the
+	 * specified set.
+	 *
+	 * @param keys the set containing keys to be retained in this map.
+	 * @return <code>true</code> if this map changed as a result of the call.
+	 */
+	public boolean retainAllKeys(FastIntSet keys) {
+		if(keys == null || _size == 0 || _keySet != null
+				&& (keys == _keySet || keys == _keySet._unmodifiable))
+			return false;
+		final int length = _keys.length;
+		boolean modified = false;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED && !keys.contains(_keys[i])) {
+				removeAt(i);
+				modified = true;
+			}
+		}
+		return modified;
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public void clear() {
+		if(_used == 0)
+			return;
+		final int length = _state.length;
+		for(int i = -1; ++i < length;) {
+			_state[i] = FREE;
+		}
+		_size = 0;
+		_used = 0;
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public void reset() {
+		clear();
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public void trimToSize() {
+		int minCap = DEFAULT_CAPACITY;
+		while(minCap * LOAD_FACTOR <= _size && minCap < MAX_CAPACITY) {
+			minCap <<= 1;
+		}
+		if(minCap < _keys.length) {
+			rehash(minCap);
+		}
+		else if(_used > _size) {
+			rehash(_keys.length);
+		}
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public void ensureCapacity(int minCapacity) {
+		ensureCapacityInternal(minCapacity);
+	}
+	/**
+	 * Returns a newly allocated snapshot array containing all keys currently stored
+	 * in this map.
+	 *
+	 * <p> Unlike {@link #keySet()}, the returned array is an independent copy:
+	 *     subsequent modifications to this map or the array do not affect each
+	 *     other, and array traversal does not support <code>remove()</code>.
+	 *     Use {@link #keySet()} for a live set view or {@link #keyIterator()}
+	 *     for zero-allocation iteration.</p>
+	 *
+	 * @return a newly allocated snapshot array of all keys in this map.
+	 */
+	public int[] keys() {
+		final int[] result = new int[_size];
+		if(_size == 0)
+			return result;
+		final int length = _keys.length;
+		for(int i = -1, j = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				result[++j] = _keys[i];
+			}
+		}
+		return result;
+	}
+	/**
+	 * Returns a newly allocated snapshot array containing all values currently stored
+	 * in this map.
+	 *
+	 * <p> Unlike <code>java.util.Map.values()</code>, which returns a live
+	 *     <code>Collection</code> view, this method returns an independent snapshot
+	 *     array symmetric with {@link #keys()}: subsequent modifications to this
+	 *     map or the array do not affect each other, and array traversal does not
+	 *     support <code>remove()</code>. Use {@link #valueIterator()} or
+	 *     {@link #entryIterator()} / {@link #entrySet()} for live, zero-allocation
+	 *     iteration.</p>
+	 *
+	 * @return a newly allocated snapshot array of all values in this map.
+	 */
+	public int[] values() {
+		final int[] result = new int[_size];
+		if(_size == 0)
+			return result;
+		final int length = _keys.length;
+		for(int i = -1, j = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				result[++j] = _values[i];
+			}
+		}
+		return result;
+	}
+	/**
+	 * Returns a live {@link FastIntSet} view of the keys contained in this map.
+	 * The set is backed by the map, so changes to the map are reflected in the
+	 * set, and vice-versa. The set supports element removal, which removes the
+	 * corresponding mapping from this map, via {@link FastIntIterator#remove},
+	 * {@link FastIntSet#remove(int)}, {@link FastIntSet#removeElement(int)},
+	 * {@link FastIntSet#removeAll(int[])}, {@link FastIntSet#removeAll(FastIntSet)},
+	 * {@link FastIntSet#retainAll(FastIntSet)}, and {@link FastIntSet#clear}.
+	 * It does not support {@link FastIntSet#add(int)} or
+	 * {@link FastIntSet#addAll(FastIntSet)}.
+	 *
+	 * @return a live {@link FastIntSet} view of this map's keys.
+	 */
+	public FastIntSet keySet() {
+		if(_keySet == null) {
+			MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+				public final void run() {
+					_keySet = new KeySet(FastIntIntMap.this);
+				}
+			});
+		}
+		return _keySet;
+	}
+	/**
+	 * Returns a live, non-boxing {@link EntrySet} view over the mappings
+	 * contained in this map.
+	 *
+	 * @return a live {@link EntrySet} view over this map's mappings.
+	 */
+	public EntrySet entrySet() {
+		if(_entrySet == null) {
+			MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+				public final void run() {
+					_entrySet = new EntrySetImpl(FastIntIntMap.this);
+				}
+			});
+		}
+		return _entrySet;
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public FastPrimitiveIterator/*FastIntIterator*/ keyIterator() {
+		return new KeyIterator(this);
+	}
+	/**
+	 * Returns a primitive iterator over the values in this map.
+	 *
+	 * @return a primitive iterator over this map's values.
+	 */
+	public FastPrimitiveIterator/*FastIntIterator*/ valueIterator() {
+		return new ValueIterator(this);
+	}
+	/**
+	 * Returns a live pooled cursor iterating directly over this map's entries
+	 * (allocated on the stack when executed in a
+	 * {@link _templates.javolution.context.StackContext StackContext}).
+	 *
+	 * @return a direct {@link EntryIterator} over this map's entries.
+	 */
+	public EntryIterator entryIterator() {
+		return EntryIteratorImpl.valueOf(this);
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public FastPrimitiveMap/*FastIntIntMap*/ unmodifiable() {
+		if(_unmodifiable == null) {
+			MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+				public final void run() {
+					_unmodifiable = new Unmodifiable(FastIntIntMap.this);
+				}
+			});
+		}
+		return (FastPrimitiveMap/*FastIntIntMap*/) _unmodifiable;
+	}
+	/**
+	 * {@inheritDoc}
+	 */
+	public FastPrimitiveMap/*FastIntIntMap*/ shared() {
+		return new Shared(this);
+	}
+	/**
+	 * Returns a copy of this map.
+	 *
+	 * @return a clone of this instance.
+	 * @throws CloneNotSupportedException if cloning is not supported.
+	 */
+	public Object/*FastIntIntMap*/ clone() throws CloneNotSupportedException {
+		/*@JVM-1.1+@
+		if(true) {
+			final FastIntIntMap c = (FastIntIntMap) super.clone();
+			c._keys = new int[_keys.length];
+			c._values = new int[_values.length];
+			c._state = new byte[_state.length];
+			System.arraycopy(_keys, 0, c._keys, 0, _keys.length);
+			System.arraycopy(_values, 0, c._values, 0, _values.length);
+			System.arraycopy(_state, 0, c._state, 0, _state.length);
+			c._mask = _mask;
+			c._threshold = _threshold;
+			c._used = _used;
+			c._size = _size;
+			c._unmodifiable = null;
+			c._keySet = null;
+			c._entrySet = null;
+			return c;
+		}
+		/**/
+		throw new UnsupportedOperationException("J2ME Not Supported Yet");
+	}
+	private final void writeObject(ObjectOutputStream s) throws IOException {
+		s.defaultWriteObject();
+		s.writeInt(_size);
+		if(_size == 0 || _keys == null)
+			return;
+		final int length = _keys.length;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				s.writeInt(_keys[i]);
+				s.writeInt(_values[i]);
+			}
+		}
+	}
+	private final void readObject(ObjectInputStream s)
+			throws IOException, ClassNotFoundException {
+		s.defaultReadObject();
+		final int count = s.readInt();
+		initCapacity(capacityForSize(count));
+		_size = 0;
+		_used = 0;
+		for(int i = -1; ++i < count;) {
+			putEntry(s.readInt(), s.readInt());
+		}
+	}
+	/**
+	 * Compares the specified object with this map for equality.
+	 *
+	 * @param o the object to be compared for equality with this map.
+	 * @return <code>true</code> if the specified object is equal to this map.
+	 */
+	public boolean equals(Object o) {
+		if(this == o)
+			return true;
+		if(!(o instanceof FastIntIntMap))
+			return false;
+		final FastIntIntMap that = (FastIntIntMap) o;
+		if(_size != that.size())
+			return false;
+		if(_size == 0)
+			return true;
+		final int length = _keys.length;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				final int key = _keys[i];
+				if(!that.containsKey(key) || _values[i] != that.get(key))
+					return false;
+			}
+		}
+		return true;
+	}
+	/**
+	 * Returns the hash code value for this map.
+	 *
+	 * @return the hash code value for this map.
+	 */
+	public int hashCode() {
+		if(_size == 0)
+			return 0;
+		int h = 0;
+		final int length = _keys.length;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				h += _keys[i] ^ _values[i];
+			}
+		}
+		return h;
+	}
+	/**
+	 * Returns a string representation of this map.
+	 *
+	 * @return a string representation of this map.
+	 */
+	public String toString() {
+		if(_size == 0)
+			return "{}";
+		final StringBuffer/*StringBuilder*/ sb = new StringBuffer/*StringBuilder*/();
+		sb.append('{');
+		boolean first = true;
+		final int length = _keys.length;
+		for(int i = -1; ++i < length;) {
+			if(_state[i] == OCCUPIED) {
+				if(!first) {
+					sb.append(',').append(' ');
+				}
+				sb.append(_keys[i]).append('=').append(_values[i]);
+				first = false;
+			}
+		}
+		return sb.append('}').toString();
+	}
+	/**
+	 * A key-value mapping (flyweight cursor handle) in a {@link FastIntIntMap}.
+	 *
+	 * <p> <b>Note:</b> To eliminate per-entry heap allocation, implementations
+	 *     reuse a single flyweight {@link Entry} instance across
+	 *     {@link EntryIterator#next()} calls. Callers must not retain a
+	 *     reference to an {@link Entry} across subsequent iterations.</p>
+	 */
+	public static interface Entry {
+		/**
+		 * Returns the key corresponding to this entry.
+		 *
+		 * @return the key corresponding to this entry.
+		 */
+		public int getKey();
+		/**
+		 * Returns the value corresponding to this entry.
+		 *
+		 * @return the value corresponding to this entry.
+		 */
+		public int getValue();
+		/**
+		 * Replaces the value corresponding to this entry with the specified
+		 * value.
+		 *
+		 * @param value new value to be stored in this entry.
+		 * @return old value corresponding to the entry.
+		 * @throws UnsupportedOperationException if this view is unmodifiable.
+		 */
+		public int setValue(int value);
+	}
+	/**
+	 * A reusable pooled cursor iterating directly over key-value entries in a
+	 * {@link FastIntIntMap}.
+	 */
+	public static interface EntryIterator extends FastPrimitiveIterator {
+		/**
+		 * Returns <code>true</code> if the iteration has more entries.
+		 *
+		 * @return <code>true</code> if the iteration has more entries.
+		 */
+		public boolean hasNext();
+		/**
+		 * Advances the cursor to the next entry and returns a flyweight
+		 * {@link Entry} handle representing the current mapping.
+		 *
+		 * @return the current {@link Entry} flyweight handle.
+		 * @throws NoSuchElementException if the iteration has no more entries.
+		 */
+		public Entry next();
+		/**
+		 * Removes the last entry returned by this cursor from the backing map.
+		 *
+		 * @throws IllegalStateException if {@link #next()} has not been called
+		 *         or {@link #remove()} has already been called for the current entry.
+		 * @throws UnsupportedOperationException if this view is unmodifiable.
+		 */
+		public void remove();
+	}
+	/**
+	 * A non-boxing live set view over the key-value mappings in a {@link FastIntIntMap}.
+	 */
+	public static interface EntrySet {
+		/**
+		 * Returns the number of entries in this view.
+		 *
+		 * @return the number of entries in this map.
+		 */
+		public int size();
+		/**
+		 * Returns <code>true</code> if this view contains no entries.
+		 *
+		 * @return <code>true</code> if this map is empty; <code>false</code> otherwise.
+		 */
+		public boolean isEmpty();
+		/**
+		 * Returns <code>true</code> if this view contains the specified
+		 * key-value mapping.
+		 *
+		 * @param key the key whose mapping is to be tested.
+		 * @param value the value expected to be associated with <code>key</code>.
+		 * @return <code>true</code> if this map maps <code>key</code> to <code>value</code>.
+		 */
+		public boolean contains(int key, int value);
+		/**
+		 * Removes the entry for the specified key only if it is currently mapped
+		 * to the specified value.
+		 *
+		 * @param key the key whose mapping is to be removed.
+		 * @param value the expected value currently associated with <code>key</code>.
+		 * @return <code>true</code> if the entry was removed.
+		 * @throws UnsupportedOperationException if this view is unmodifiable.
+		 */
+		public boolean remove(int key, int value);
+		/**
+		 * Removes all entries from this view (and its backing map).
+		 *
+		 * @throws UnsupportedOperationException if this view is unmodifiable.
+		 */
+		public void clear();
+		/**
+		 * Returns a pooled {@link EntryIterator} over the entries in this view.
+		 *
+		 * @return an {@link EntryIterator} over this map's entries.
+		 */
+		public EntryIterator iterator();
+	}
+	private static final class KeyIterator implements FastIntIterator {
+		private final FastIntIntMap _map;
+		private int _cursor;
+		private int _lastKey;
+		private boolean _canRemove;
+		private KeyIterator(FastIntIntMap map) {
+			_map = map;
+			if(map._size == 0) {
+				_cursor = map._keys.length;
+				return;
+			}
+			advance();
+		}
+		private final void advance() {
+			for(final int length = _map._keys.length; _cursor < length
+					&& _map._state[_cursor] != OCCUPIED;) {
+				++_cursor;
+			}
+		}
+		public final boolean hasNext() {
+			advance();
+			return _cursor < _map._keys.length;
+		}
+		public final int next() {
+			if(!hasNext())
+				throw new NoSuchElementException();
+			final int key = _map._keys[_cursor++];
+			_lastKey = key;
+			_canRemove = true;
+			advance();
+			return key;
+		}
+		public final void remove() {
+			if(!_canRemove)
+				throw new IllegalStateException();
+			_map.removeKey(_lastKey);
+			_canRemove = false;
+		}
+	}
+	private static final class ValueIterator implements FastIntIterator {
+		private final FastIntIntMap _map;
+		private int _cursor;
+		private int _lastKey;
+		private boolean _canRemove;
+		private ValueIterator(FastIntIntMap map) {
+			_map = map;
+			if(map._size == 0) {
+				_cursor = map._keys.length;
+				return;
+			}
+			advance();
+		}
+		private final void advance() {
+			for(final int length = _map._keys.length; _cursor < length
+					&& _map._state[_cursor] != OCCUPIED;) {
+				++_cursor;
+			}
+		}
+		public final boolean hasNext() {
+			advance();
+			return _cursor < _map._keys.length;
+		}
+		public final int next() {
+			if(!hasNext())
+				throw new NoSuchElementException();
+			final int idx = _cursor++, val = _map._values[idx];
+			_lastKey = _map._keys[idx];
+			_canRemove = true;
+			advance();
+			return val;
+		}
+		public final void remove() {
+			if(!_canRemove)
+				throw new IllegalStateException();
+			_map.removeKey(_lastKey);
+			_canRemove = false;
+		}
+	}
+	private static final class KeySet extends FastIntSet {
+		private final FastIntIntMap _map;
+		private KeySet(FastIntIntMap map) {
+			super((Void) null);
+			_map = map;
+		}
+		public final int size() {
+			return _map.size();
+		}
+		public final boolean isEmpty() {
+			return _map.isEmpty();
+		}
+		public final boolean add(int value) {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final boolean contains(int value) {
+			return _map.containsKey(value);
+		}
+		public final boolean remove(int value) {
+			return _map.removeKey(value);
+		}
+		public final boolean removeElement(int value) {
+			return _map.removeKey(value);
+		}
+		public final void clear() {
+			_map.clear();
+		}
+		public final void reset() {
+			_map.clear();
+		}
+		public final void trimToSize() {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final void ensureCapacity(int min) {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final boolean addAll(int[] values) {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final boolean addAll(FastIntSet values) {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final boolean containsAll(int[] values) {
+			final int length;
+			if(values == null || (length = values.length) == 0)
+				return true;
+			if(_map.isEmpty())
+				return false;
+			for(int i = -1; ++i < length;) {
+				if(!_map.containsKey(values[i]))
+					return false;
+			}
+			return true;
+		}
+		public final boolean containsAll(FastIntSet values) {
+			if(values == null || values == this || values.isEmpty())
+				return true;
+			if(_map.isEmpty())
+				return false;
+			final FastIntIterator it = (FastIntIterator) values.iterator();
+			while(it.hasNext()) {
+				if(!_map.containsKey(it.next()))
+					return false;
+			}
+			return true;
+		}
+		public final boolean removeAll(int[] values) {
+			return _map.removeAllKeys(values);
+		}
+		public final boolean removeAll(FastIntSet values) {
+			return _map.removeAllKeys(values);
+		}
+		public final boolean retainAll(FastIntSet values) {
+			return _map.retainAllKeys(values);
+		}
+		public final int[] toArray() {
+			return _map.keys();
+		}
+		public final FastPrimitiveIterator/*FastIntIterator*/ iterator() {
+			return _map.keyIterator();
+		}
+		public final FastPrimitiveCollection/*FastIntSet*/ shared() {
+			throw new UnsupportedOperationException("Key set view");
+		}
+		public final Object/*FastIntSet*/ clone()
+				throws CloneNotSupportedException {
+			/*@JVM-1.1+@
+			if(true)
+				return new FastIntSet(_map.keys());
+			/**/
+			throw new UnsupportedOperationException("J2ME Not Supported Yet");
+		}
+		public final boolean equals(Object o) {
+			if(this == o)
+				return true;
+			if(!(o instanceof FastIntSet))
+				return false;
+			final FastIntSet that = (FastIntSet) o;
+			if(_map.size() != that.size())
+				return false;
+			return containsAll(that);
+		}
+		public final int hashCode() {
+			if(_map.isEmpty())
+				return 0;
+			int h = 0;
+			final FastIntIterator it = (FastIntIterator) _map.keyIterator();
+			while(it.hasNext()) {
+				h += it.next();
+			}
+			return h;
+		}
+		public final String toString() {
+			if(_map.isEmpty())
+				return "[]";
+			final StringBuffer/*StringBuilder*/ sb = new StringBuffer/*StringBuilder*/();
+			sb.append('[');
+			boolean first = true;
+			final FastIntIterator it = (FastIntIterator) _map.keyIterator();
+			while(it.hasNext()) {
+				if(!first) {
+					sb.append(',').append(' ');
+				}
+				sb.append(it.next());
+				first = false;
+			}
+			return sb.append(']').toString();
+		}
+	}
+	private static final class EntrySetImpl implements EntrySet {
+		private final FastIntIntMap _map;
+		private EntrySetImpl(FastIntIntMap map) {
+			_map = map;
+		}
+		public final int size() {
+			return _map.size();
+		}
+		public final boolean isEmpty() {
+			return _map.isEmpty();
+		}
+		public final boolean contains(int key, int value) {
+			return _map.containsEntry(key, value);
+		}
+		public final boolean remove(int key, int value) {
+			return _map.removeEntry(key, value);
+		}
+		public final void clear() {
+			_map.clear();
+		}
+		public final EntryIterator iterator() {
+			return _map.entryIterator();
+		}
+		public final boolean equals(Object o) {
+			if(o == this)
+				return true;
+			if(o instanceof EntrySetImpl)
+				return _map.equals(((EntrySetImpl) o)._map);
+			if(o instanceof UnmodifiableEntrySet)
+				return _map.equals(((UnmodifiableEntrySet) o)._map);
+			if(!(o instanceof EntrySet))
+				return false;
+			final EntrySet that = (EntrySet) o;
+			if(size() != that.size())
+				return false;
+			for(final EntryIterator it = iterator(); it.hasNext();) {
+				final Entry entry = it.next();
+				if(!that.contains(entry.getKey(), entry.getValue()))
+					return false;
+			}
+			return true;
+		}
+		public final int hashCode() {
+			return _map.hashCode();
+		}
+		public final String toString() {
+			return _map.toString();
+		}
+	}
+	private static final class UnmodifiableEntrySet implements EntrySet {
+		private final FastIntIntMap _map;
+		private UnmodifiableEntrySet(FastIntIntMap map) {
+			_map = map;
+		}
+		public final int size() {
+			return _map.size();
+		}
+		public final boolean isEmpty() {
+			return _map.isEmpty();
+		}
+		public final boolean contains(int key, int value) {
+			return _map.containsEntry(key, value);
+		}
+		public final boolean remove(int key, int value) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final void clear() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final EntryIterator iterator() {
+			return UnmodifiableEntryIterator.valueOf(_map.entryIterator());
+		}
+		public final boolean equals(Object o) {
+			if(o == this)
+				return true;
+			if(o instanceof UnmodifiableEntrySet)
+				return _map.equals(((UnmodifiableEntrySet) o)._map);
+			if(o instanceof EntrySetImpl)
+				return _map.equals(((EntrySetImpl) o)._map);
+			if(!(o instanceof EntrySet))
+				return false;
+			final EntrySet that = (EntrySet) o;
+			if(size() != that.size())
+				return false;
+			for(final EntryIterator it = iterator(); it.hasNext();) {
+				final Entry entry = it.next();
+				if(!that.contains(entry.getKey(), entry.getValue()))
+					return false;
+			}
+			return true;
+		}
+		public final int hashCode() {
+			return _map.hashCode();
+		}
+		public final String toString() {
+			return _map.toString();
+		}
+	}
+	private static final class EntryIteratorImpl
+			implements EntryIterator, Entry {
+		private static final ObjectFactory FACTORY = new ObjectFactory() {
+			protected final Object create() {
+				return new EntryIteratorImpl();
+			}
+			protected final void cleanup(Object obj) {
+				((EntryIteratorImpl) obj)._map = null;
+			}
+		};
+		private FastIntIntMap _map;
+		private int _lastValue;
+		private int _cursor;
+		private int _lastIdx;
+		private int _lastKey;
+		private boolean _hasEntry;
+		private boolean _canRemove;
+		private EntryIteratorImpl() {}
+		private EntryIteratorImpl(FastIntIntMap map) {
+			_map = map;
+			_lastIdx = -1;
+			if(map._size == 0) {
+				_cursor = map._keys.length;
+				return;
+			}
+			advance();
+		}
+		public final boolean hasNext() {
+			advance();
+			return _cursor < _map._keys.length;
+		}
+		public final Entry next() {
+			advance();
+			if(_cursor >= _map._keys.length)
+				throw new NoSuchElementException();
+			final int idx = _cursor++;
+			_lastIdx = idx;
+			_lastKey = _map._keys[idx];
+			_lastValue = _map._values[idx];
+			_hasEntry = true;
+			_canRemove = true;
+			advance();
+			return this;
+		}
+		public final void remove() {
+			if(!_canRemove)
+				throw new IllegalStateException();
+			final int idx = locate();
+			if(idx >= 0) {
+				_map.removeAt(idx);
+			}
+			_lastIdx = -1;
+			_canRemove = false;
+		}
+		public final int getKey() {
+			if(!_hasEntry)
+				throw new IllegalStateException();
+			return _lastKey;
+		}
+		public final int getValue() {
+			if(!_hasEntry)
+				throw new IllegalStateException();
+			if(_canRemove) {
+				final int idx = locate();
+				if(idx >= 0)
+					return _lastValue = _map._values[idx];
+			}
+			return _lastValue;
+		}
+		public final int setValue(int value) {
+			if(!_hasEntry)
+				throw new IllegalStateException();
+			final int old = _lastValue;
+			if(_canRemove) {
+				final int idx = locate();
+				if(idx >= 0) {
+					final int current = _map._values[idx];
+					_map._values[idx] = value;
+					_lastValue = value;
+					return current;
+				}
+			}
+			_lastValue = value;
+			return old;
+		}
+		public final boolean equals(Object o) {
+			if(o == this)
+				return true;
+			if(!_hasEntry || !(o instanceof Entry))
+				return false;
+			final Entry that = (Entry) o;
+			return _lastKey == that.getKey() && getValue() == that.getValue();
+		}
+		public final int hashCode() {
+			if(!_hasEntry)
+				return super.hashCode();
+			return _lastKey ^ getValue();
+		}
+		public final String toString() {
+			if(!_hasEntry)
+				return super.toString();
+			return _lastKey + "=" + getValue();
+		}
+		private final void advance() {
+			for(final int length = _map._keys.length; _cursor < length
+					&& _map._state[_cursor] != OCCUPIED;) {
+				++_cursor;
+			}
+		}
+		private final int locate() {
+			if(_lastIdx >= 0 && _lastIdx < _map._keys.length
+					&& _map._state[_lastIdx] == OCCUPIED
+					&& _map._keys[_lastIdx] == _lastKey)
+				return _lastIdx;
+			return _lastIdx = _map.indexOf(_lastKey);
+		}
+		private static final EntryIteratorImpl valueOf(FastIntIntMap map) {
+			final EntryIteratorImpl it = (EntryIteratorImpl) FACTORY.object();
+			it._map = map;
+			it._cursor = 0;
+			it._lastIdx = -1;
+			it._hasEntry = false;
+			it._canRemove = false;
+			if(map._size == 0) {
+				it._cursor = map._keys.length;
+			}
+			else {
+				it.advance();
+			}
+			return it;
+		}
+	}
+	private static final class UnmodifiableEntryIterator
+			implements EntryIterator, Entry {
+		private static final ObjectFactory FACTORY = new ObjectFactory() {
+			protected final Object create() {
+				return new UnmodifiableEntryIterator();
+			}
+			protected final void cleanup(Object obj) {
+				final UnmodifiableEntryIterator it = (UnmodifiableEntryIterator) obj;
+				it._it = null;
+				it._entry = null;
+			}
+		};
+		private EntryIterator _it;
+		private Entry _entry;
+		private UnmodifiableEntryIterator() {}
+		public final boolean hasNext() {
+			return _it.hasNext();
+		}
+		public final Entry next() {
+			_entry = _it.next();
+			return this;
+		}
+		public final void remove() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final int getKey() {
+			if(_entry == null)
+				throw new IllegalStateException();
+			return _entry.getKey();
+		}
+		public final int getValue() {
+			if(_entry == null)
+				throw new IllegalStateException();
+			return _entry.getValue();
+		}
+		public final int setValue(int value) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean equals(Object o) {
+			if(o == this)
+				return true;
+			if(_entry == null)
+				return false;
+			return _entry.equals(o);
+		}
+		public final int hashCode() {
+			if(_entry == null)
+				return super.hashCode();
+			return _entry.hashCode();
+		}
+		public final String toString() {
+			if(_entry == null)
+				return super.toString();
+			return _entry.toString();
+		}
+		private static final UnmodifiableEntryIterator valueOf(
+				EntryIterator base) {
+			final UnmodifiableEntryIterator it = (UnmodifiableEntryIterator) FACTORY
+					.object();
+			it._it = base;
+			it._entry = null;
+			return it;
+		}
+	}
+	private static final class Unmodifiable extends FastIntIntMap
+			implements Cloneable, Reusable, Serializable {
+		private final FastIntIntMap _map;
+		private Unmodifiable(FastIntIntMap map) {
+			super((Void) null);
+			_map = map;
+		}
+		public final int size() {
+			return _map.size();
+		}
+		public final boolean isEmpty() {
+			return _map.isEmpty();
+		}
+		public final int get(int key) {
+			return _map.get(key);
+		}
+		public final int get(int key, int valueIfKeyNotFound) {
+			return _map.get(key, valueIfKeyNotFound);
+		}
+		public final boolean containsKey(int key) {
+			return _map.containsKey(key);
+		}
+		public final boolean containsValue(int value) {
+			return _map.containsValue(value);
+		}
+		public final boolean containsEntry(int key, int value) {
+			return _map.containsEntry(key, value);
+		}
+		public final int put(int key, int value) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean putIfAbsent(int key, int value) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean putAll(int[] keys, int[] values) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean putAll(FastIntIntMap map) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final int remove(int key) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final int remove(int key, int valueIfKeyNotFound) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean removeKey(int key) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean removeEntry(int key, int value) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean removeAllKeys(int[] keys) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean removeAllKeys(FastIntSet keys) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final boolean retainAllKeys(FastIntSet keys) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final void clear() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final void reset() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final void trimToSize() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final void ensureCapacity(int min) {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final int[] keys() {
+			return _map.keys();
+		}
+		public final int[] values() {
+			return _map.values();
+		}
+		public final FastIntSet keySet() {
+			return (FastIntSet) _map.keySet().unmodifiable();
+		}
+		public final EntrySet entrySet() {
+			if(_entrySet == null) {
+				MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+					public final void run() {
+						_entrySet = new UnmodifiableEntrySet(_map);
+					}
+				});
+			}
+			return _entrySet;
+		}
+		public final FastPrimitiveIterator/*FastIntIterator*/ keyIterator() {
+			final FastIntIterator it = (FastIntIterator) _map.keyIterator();
+			return new FastIntIterator() {
+				public final boolean hasNext() {
+					return it.hasNext();
+				}
+				public final int next() {
+					return it.next();
+				}
+				public final void remove() {
+					throw new UnsupportedOperationException("Unmodifiable");
+				}
+			};
+		}
+		public final FastPrimitiveIterator/*FastIntIterator*/ valueIterator() {
+			final FastIntIterator it = (FastIntIterator) _map.valueIterator();
+			return new FastIntIterator() {
+				public final boolean hasNext() {
+					return it.hasNext();
+				}
+				public final int next() {
+					return it.next();
+				}
+				public final void remove() {
+					throw new UnsupportedOperationException("Unmodifiable");
+				}
+			};
+		}
+		public final EntryIterator entryIterator() {
+			return UnmodifiableEntryIterator.valueOf(_map.entryIterator());
+		}
+		public final FastPrimitiveMap/*FastIntIntMap*/ unmodifiable() {
+			return this;
+		}
+		public final FastPrimitiveMap/*FastIntIntMap*/ shared() {
+			throw new UnsupportedOperationException("Unmodifiable");
+		}
+		public final Object/*FastIntIntMap*/ clone()
+				throws CloneNotSupportedException {
+			return _map.clone();
+		}
+		public final boolean equals(Object o) {
+			return _map.equals(o);
+		}
+		public final int hashCode() {
+			return _map.hashCode();
+		}
+		public final String toString() {
+			return _map.toString();
+		}
+	}
+	private static final class Shared extends FastIntIntMap
+			implements Cloneable, Reusable, Serializable {
+		private final FastIntIntMap _map;
+		private final ReadWriteLock _lock;
+		private Shared(FastIntIntMap map) {
+			super((Void) null);
+			_map = map;
+			_lock = new ReentrantWriterPreferenceReadWriteLock();
+		}
+		public final int size() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.size();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean isEmpty() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.isEmpty();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int get(int key) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.get(key);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int get(int key, int valueIfKeyNotFound) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.get(key, valueIfKeyNotFound);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean containsKey(int key) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.containsKey(key);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean containsValue(int value) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.containsValue(value);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean containsEntry(int key, int value) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.containsEntry(key, value);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int put(int key, int value) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.put(key, value);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean putIfAbsent(int key, int value) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.putIfAbsent(key, value);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean putAll(int[] keys, int[] values) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.putAll(keys, values);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean putAll(FastIntIntMap map) {
+			if(map == null || map == this)
+				return false;
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.putAll(map);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int remove(int key) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.remove(key);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int remove(int key, int valueIfKeyNotFound) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.remove(key, valueIfKeyNotFound);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean removeKey(int key) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.removeKey(key);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean removeEntry(int key, int value) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.removeEntry(key, value);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean removeAllKeys(int[] keys) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							return _map.removeAllKeys(keys);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean removeAllKeys(FastIntSet keys) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							if(keys == null)
+								return false;
+							if(_keySet != null && (keys == _keySet
+									|| keys == _keySet._unmodifiable)) {
+								if(_map.isEmpty())
+									return false;
+								_map.clear();
+								return true;
+							}
+							return _map.removeAllKeys(keys);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean retainAllKeys(FastIntSet keys) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							if(keys == null
+									|| _keySet != null && (keys == _keySet
+											|| keys == _keySet._unmodifiable))
+								return false;
+							return _map.retainAllKeys(keys);
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final void clear() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							_map.clear();
+							return;
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final void reset() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							_map.reset();
+							return;
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final void trimToSize() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							_map.trimToSize();
+							return;
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final void ensureCapacity(int min) {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync w = _lock.writeLock();
+				for(;;) {
+					try {
+						w.acquire();
+						try {
+							_map.ensureCapacity(min);
+							return;
+						}
+						finally {
+							w.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int[] keys() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.keys();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int[] values() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.values();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final FastIntSet keySet() {
+			if(_keySet == null) {
+				MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+					public final void run() {
+						_keySet = new KeySet(Shared.this);
+					}
+				});
+			}
+			return _keySet;
+		}
+		public final EntrySet entrySet() {
+			if(_entrySet == null) {
+				MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+					public final void run() {
+						_entrySet = new EntrySetImpl(Shared.this);
+					}
+				});
+			}
+			return _entrySet;
+		}
+		public final FastPrimitiveIterator/*FastIntIterator*/ keyIterator() {
+			FastIntIterator raw;
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							raw = (FastIntIterator) _map.keyIterator();
+							break;
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			final FastIntIterator it = raw;
+			return new FastIntIterator() {
+				public final boolean hasNext() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync r = _lock.readLock();
+						for(;;) {
+							try {
+								r.acquire();
+								try {
+									return it.hasNext();
+								}
+								finally {
+									r.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+				public final int next() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync r = _lock.readLock();
+						for(;;) {
+							try {
+								r.acquire();
+								try {
+									return it.next();
+								}
+								finally {
+									r.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+				public final void remove() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync w = _lock.writeLock();
+						for(;;) {
+							try {
+								w.acquire();
+								try {
+									it.remove();
+									return;
+								}
+								finally {
+									w.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+			};
+		}
+		public final FastPrimitiveIterator/*FastIntIterator*/ valueIterator() {
+			FastIntIterator raw;
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							raw = (FastIntIterator) _map.valueIterator();
+							break;
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			final FastIntIterator it = raw;
+			return new FastIntIterator() {
+				public final boolean hasNext() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync r = _lock.readLock();
+						for(;;) {
+							try {
+								r.acquire();
+								try {
+									return it.hasNext();
+								}
+								finally {
+									r.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+				public final int next() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync r = _lock.readLock();
+						for(;;) {
+							try {
+								r.acquire();
+								try {
+									return it.next();
+								}
+								finally {
+									r.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+				public final void remove() {
+					boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+					try {
+						final Sync w = _lock.writeLock();
+						for(;;) {
+							try {
+								w.acquire();
+								try {
+									it.remove();
+									return;
+								}
+								finally {
+									w.release();
+								}
+							}
+							catch(final InterruptedException ex) {
+								wasInterrupted = true;
+							}
+						}
+					}
+					finally {
+						if(wasInterrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
+				}
+			};
+		}
+		public final EntryIterator entryIterator() {
+			return new SharedEntryIterator();
+		}
+		public final FastPrimitiveMap/*FastIntIntMap*/ unmodifiable() {
+			if(_unmodifiable == null) {
+				MemoryArea.getMemoryArea(this).executeInArea(new Runnable() {
+					public final void run() {
+						_unmodifiable = new Unmodifiable(Shared.this);
+					}
+				});
+			}
+			return (FastPrimitiveMap/*FastIntIntMap*/) _unmodifiable;
+		}
+		public final FastPrimitiveMap/*FastIntIntMap*/ shared() {
+			return this;
+		}
+		public final Object/*FastIntIntMap*/ clone()
+				throws CloneNotSupportedException {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.clone();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final boolean equals(Object o) {
+			if(this == o)
+				return true;
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.equals(o);
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final int hashCode() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.hashCode();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		public final String toString() {
+			boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+			try {
+				final Sync r = _lock.readLock();
+				for(;;) {
+					try {
+						r.acquire();
+						try {
+							return _map.toString();
+						}
+						finally {
+							r.release();
+						}
+					}
+					catch(final InterruptedException ex) {
+						wasInterrupted = true;
+					}
+				}
+			}
+			finally {
+				if(wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		private final class SharedEntryIterator
+				implements EntryIterator, Entry {
+			private final EntryIteratorImpl _it;
+			private SharedEntryIterator() {
+				EntryIteratorImpl raw;
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								raw = new EntryIteratorImpl(_map);
+								break;
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				_it = raw;
+			}
+			public final boolean hasNext() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								return _it.hasNext();
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final Entry next() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								_it.next();
+								return this;
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final void remove() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync w = _lock.writeLock();
+					for(;;) {
+						try {
+							w.acquire();
+							try {
+								_it.remove();
+								return;
+							}
+							finally {
+								w.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final int getKey() {
+				return _it.getKey();
+			}
+			public final int getValue() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								return _it.getValue();
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final int setValue(int value) {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync w = _lock.writeLock();
+					for(;;) {
+						try {
+							w.acquire();
+							try {
+								return _it.setValue(value);
+							}
+							finally {
+								w.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final boolean equals(Object o) {
+				if(o == this)
+					return true;
+				if(!(o instanceof Entry))
+					return false;
+				int key, val;
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								if(!_it._hasEntry)
+									return false;
+								key = _it._lastKey;
+								val = _it.getValue();
+								break;
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				final Entry that = (Entry) o;
+				return key == that.getKey() && val == that.getValue();
+			}
+			public final int hashCode() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								if(!_it._hasEntry)
+									return super.hashCode();
+								return _it.hashCode();
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			public final String toString() {
+				boolean wasInterrupted = /*@JVM-1.1+@ true ? Thread.interrupted() : /**/false;
+				try {
+					final Sync r = _lock.readLock();
+					for(;;) {
+						try {
+							r.acquire();
+							try {
+								if(!_it._hasEntry)
+									return super.toString();
+								return _it.toString();
+							}
+							finally {
+								r.release();
+							}
+						}
+						catch(final InterruptedException ex) {
+							wasInterrupted = true;
+						}
+					}
+				}
+				finally {
+					if(wasInterrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+		}
+	}
+}
